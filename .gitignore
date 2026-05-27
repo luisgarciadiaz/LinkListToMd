@@ -1,1 +1,4 @@
 links.txt
+__pycache__/
+*.pyc
+processed_links.db

@@ -4,6 +4,7 @@ import argparse
 import re
 import hashlib
 import sqlite3
+import time
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,9 @@ from youtube_transcript_api import YouTubeTranscriptApi, NoTranscriptFound, Tran
 OLLAMA_URL = "http://localhost:11434/api/generate"
 MODEL = "qwen2.5-coder:7b"
 MAX_CHARS = 40000
+NUM_CTX = 8192
+KEEP_ALIVE = "0"
+DELAY = 2
 OUTPUT_DIR = r"G:\My Drive\07_Notes\0. Inbox"
 LINKS_FILE = "links.txt"
 DB_FILE = "processed_links.db"
@@ -60,11 +64,11 @@ def extract_video_id(url: str) -> str | None:
     return None
 
 
-def get_youtube_transcript(url: str) -> str | None:
+def get_youtube_transcript(url: str) -> tuple[str | None, str]:
     video_id = extract_video_id(url)
     if not video_id:
         print(f"[ERROR] Could not extract video ID from {url}")
-        return None
+        return None, ""
 
     for lang in ("es", "en"):
         try:
@@ -72,18 +76,21 @@ def get_youtube_transcript(url: str) -> str | None:
             lines = [item["text"] for item in transcript]
             text = " ".join(lines)
             print(f"  [OK] Transcript fetched ({lang}, {len(lines)} segments)")
-            return text[:MAX_CHARS]
+            return text[:MAX_CHARS], ""
         except (NoTranscriptFound, TranscriptsDisabled):
             continue
+        except requests.exceptions.Timeout:
+            print(f"  [WARN] Transcript attempt {lang} timed out")
+            return None, "1"
         except Exception as e:
             print(f"  [WARN] Transcript attempt {lang} failed: {e}")
             continue
 
     print(f"[ERROR] No transcript available for {url} (tried: es, en)")
-    return None
+    return None, "404"
 
 
-def get_webpage_text(url: str) -> str | None:
+def get_webpage_text(url: str) -> tuple[str | None, str]:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -91,13 +98,31 @@ def get_webpage_text(url: str) -> str | None:
             "Chrome/125.0.0.0 Safari/537.36"
         )
     }
+    status = ""
     try:
         response = requests.get(url, headers=headers, timeout=30)
         response.raise_for_status()
         response.encoding = response.apparent_encoding or "utf-8"
+    except requests.exceptions.HTTPError as e:
+        code = e.response.status_code if e.response is not None else 0
+        if code == 403:
+            status = "403"
+        elif code == 404:
+            status = "404"
+        elif code == 429:
+            status = "429"
+        elif code >= 500:
+            status = "5xx"
+        else:
+            status = str(code)
+        print(f"[ERROR] HTTP {code} fetching {url}")
+        return None, status
+    except requests.exceptions.Timeout:
+        print(f"[ERROR] Timeout fetching {url}")
+        return None, "1"
     except Exception as e:
         print(f"[ERROR] Failed to fetch {url}: {e}")
-        return None
+        return None, ""
 
     soup = BeautifulSoup(response.text, "html.parser")
 
@@ -113,15 +138,16 @@ def get_webpage_text(url: str) -> str | None:
     text = text.strip()
 
     print(f"  [OK] Webpage fetched ({len(text)} chars)")
-    return text[:MAX_CHARS]
+    return text[:MAX_CHARS], ""
 
 
-def summarize_with_ollama(text: str, url: str) -> str | None:
+def summarize_with_ollama(text: str, url: str, model: str = MODEL, num_ctx: int = NUM_CTX, keep_alive: str = KEEP_ALIVE) -> tuple[str, int, int] | None:
     prompt = PROMPT_TEMPLATE.format(url=url, text=text)
     payload = {
-        "model": MODEL,
+        "model": model,
         "prompt": prompt,
-        "options": {"num_ctx": 32768},
+        "options": {"num_ctx": num_ctx},
+        "keep_alive": keep_alive,
         "stream": False,
     }
     try:
@@ -132,7 +158,9 @@ def summarize_with_ollama(text: str, url: str) -> str | None:
         if not result:
             print("[ERROR] Ollama returned empty response")
             return None
-        return result
+        eval_tokens = data.get("eval_count", 0)
+        prompt_tokens = data.get("prompt_eval_count", 0)
+        return result, eval_tokens, prompt_tokens
     except requests.exceptions.ConnectionError:
         print("[ERROR] Ollama is not running. Start it with 'ollama serve'")
         return None
@@ -205,29 +233,52 @@ def init_db(db_path: str) -> sqlite3.Connection:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             url TEXT NOT NULL UNIQUE,
             processed_date TEXT NOT NULL,
-            file_path TEXT NOT NULL
+            file_path TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT ''
         )
     """)
+    try:
+        conn.execute("ALTER TABLE processed ADD COLUMN status TEXT NOT NULL DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
     conn.commit()
     return conn
 
 
 def is_already_processed(conn: sqlite3.Connection, url: str) -> bool:
-    cur = conn.execute("SELECT 1 FROM processed WHERE url = ?", (url,))
+    cur = conn.execute(
+        "SELECT 1 FROM processed WHERE url = ? AND file_path != ''", (url,)
+    )
     return cur.fetchone() is not None
 
 
-def mark_processed(conn: sqlite3.Connection, url: str, file_path: str):
+def mark_processed(conn: sqlite3.Connection, url: str, file_path: str, status: str = ""):
     conn.execute(
-        "INSERT OR IGNORE INTO processed (url, processed_date, file_path) VALUES (?, ?, ?)",
-        (url, datetime.now().isoformat(), file_path),
+        "INSERT OR REPLACE INTO processed (url, processed_date, file_path, status) VALUES (?, ?, ?, ?)",
+        (url, datetime.now().isoformat(), file_path, status),
     )
     conn.commit()
+
+
+
+def unload_model(model: str = MODEL):
+    try:
+        requests.post("http://localhost:11434/api/generate", json={
+            "model": model,
+            "keep_alive": 0,
+        }, timeout=10)
+    except Exception:
+        pass
 
 
 def main():
     parser = argparse.ArgumentParser(description="Convert URLs to Markdown notes via Ollama")
     parser.add_argument("--limit", "-l", type=int, default=0, help="Only process first N URLs")
+    parser.add_argument("--model", "-m", type=str, default=MODEL, help=f"Ollama model name (default: {MODEL})")
+    parser.add_argument("--keep-alive", "-k", type=str, default=KEEP_ALIVE, help="Ollama keep_alive duration. '0'=unload, '5m', '-1'=never. Default: '0'")
+    parser.add_argument("--delay", "-d", type=float, default=DELAY, help=f"Seconds to sleep between URLs (default: {DELAY})")
+    parser.add_argument("--num-ctx", type=int, default=NUM_CTX, help=f"Ollama context window size (default: {NUM_CTX})")
+    parser.add_argument("--batch-size", "-b", type=int, default=0, help="Process N URLs per batch, unload model between batches")
     args = parser.parse_args()
 
     output_path = Path(OUTPUT_DIR)
@@ -243,10 +294,21 @@ def main():
     if args.limit > 0:
         urls = urls[:args.limit]
 
-    print(f"Processing {len(urls)} URL(s) -> {OUTPUT_DIR}\n")
+    print(f"Processing {len(urls)} URL(s) -> {OUTPUT_DIR}")
+    print(f"Model: {args.model}, num_ctx: {args.num_ctx}, keep_alive: {args.keep_alive}")
+    if args.delay > 0:
+        print(f"Delay between URLs: {args.delay}s")
+    if args.batch_size > 0:
+        print(f"Batch size: {args.batch_size} (unloading model between batches)")
+    print()
 
     success = 0
     for i, url in enumerate(urls, 1):
+        if args.batch_size > 0 and i > 1 and (i - 1) % args.batch_size == 0:
+            print(f"--- Batch boundary: unloading model ({args.model}) ---")
+            unload_model(args.model)
+            time.sleep(2)
+
         print(f"[{i}/{len(urls)}] {url}")
 
         if is_already_processed(conn, url):
@@ -254,31 +316,134 @@ def main():
             continue
 
         if is_youtube_url(url):
-            raw_text = get_youtube_transcript(url)
+            raw_text, status = get_youtube_transcript(url)
         else:
-            raw_text = get_webpage_text(url)
+            raw_text, status = get_webpage_text(url)
 
         if not raw_text:
-            print(f"  [SKIP] No content extracted\n")
+            mark_processed(conn, url, "", status)
+            print(f"  [SKIP] No content extracted (status: {status or 'error'})\n")
             continue
 
-        print(f"  [*] Sending to Ollama ({MODEL})...")
-        markdown = summarize_with_ollama(raw_text, url)
+        print(f"  [*] Sending to Ollama ({args.model})...")
+        markdown = summarize_with_ollama(
+            raw_text, url,
+            model=args.model,
+            num_ctx=args.num_ctx,
+            keep_alive=args.keep_alive,
+        )
         if not markdown:
+            mark_processed(conn, url, "", status)
             print(f"  [SKIP] LLM processing failed\n")
             continue
 
+        markdown, eval_tokens, prompt_tokens = markdown
         markdown = markdown + f"\n\n---\n## FULLTEXT RETRIEVED\n\n{raw_text}"
         filepath = save_markdown(markdown, url, OUTPUT_DIR)
         if filepath:
-            mark_processed(conn, url, filepath)
+            mark_processed(conn, url, filepath, status)
             success += 1
-            print(f"  [SAVED] {filepath}\n")
+            print(f"  [SAVED] {filepath} ({eval_tokens} tokens | {prompt_tokens} prompt)")
         else:
-            print(f"  [SKIP] File save failed\n")
+            mark_processed(conn, url, "", status)
+            print(f"  [SKIP] File save failed")
+
+        if args.delay > 0 and i < len(urls):
+            time.sleep(args.delay)
+        print()
+
+    if args.keep_alive == "0":
+        unload_model(args.model)
 
     print(f"Done. {success}/{len(urls)} succeeded.")
 
+    show_error_summary_and_retry(conn)
+
+
+def show_error_summary_and_retry(conn: sqlite3.Connection):
+    cur = conn.execute(
+        "SELECT status, COUNT(*) FROM processed WHERE status != '' GROUP BY status ORDER BY status"
+    )
+    errors = cur.fetchall()
+    if not errors:
+        return
+
+    print("\n=== Errors from this run ===")
+    for status, count in errors:
+        print(f"  {status}: {count} file(s)")
+    print()
+
+    try:
+        response = input("Enter error codes to reprocess (comma-separated, e.g. 404,403) or press Enter to skip: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if not response:
+        return
+
+    codes = [c.strip() for c in response.split(",") if c.strip()]
+    placeholders = ",".join("?" for _ in codes)
+    cur = conn.execute(
+        f"SELECT url, status FROM processed WHERE status IN ({placeholders}) AND file_path == ''",
+        codes,
+    )
+    rows = cur.fetchall()
+    if not rows:
+        print("No URLs found with those error codes.")
+        return
+
+    retry_urls = [(url, old_status) for url, old_status in rows]
+    print(f"\nReprocessing {len(retry_urls)} URL(s)...\n")
+
+    same = 0
+    new_success = 0
+    for url, old_status in retry_urls:
+        conn.execute("DELETE FROM processed WHERE url = ?", (url,))
+        conn.commit()
+
+        print(f"  [RETRY] {url}")
+        if is_youtube_url(url):
+            raw_text, status = get_youtube_transcript(url)
+        else:
+            raw_text, status = get_webpage_text(url)
+
+        if not raw_text:
+            mark_processed(conn, url, "", status)
+            if status == old_status:
+                same += 1
+            print(f"    -> status: {status or 'error'}")
+            continue
+
+        markdown = summarize_with_ollama(raw_text, url)
+        if not markdown:
+            mark_processed(conn, url, "", status)
+            if status == old_status:
+                same += 1
+            print(f"    -> LLM failed, status: {status}")
+            continue
+
+        markdown, _eval, _prompt = markdown
+        markdown = markdown + f"\n\n---\n## FULLTEXT RETRIEVED\n\n{raw_text}"
+        filepath = save_markdown(markdown, url, OUTPUT_DIR)
+        if filepath:
+            mark_processed(conn, url, filepath, status)
+            new_success += 1
+            print(f"    -> SUCCESS: {filepath}")
+        else:
+            mark_processed(conn, url, "", status)
+            if status == old_status:
+                same += 1
+            print(f"    -> save failed")
+
+    print(
+        f"\nYou asked to reprocess {len(retry_urls)} file(s): "
+        f"{new_success} succeeded, {same} stayed the same, "
+        f"{len(retry_urls) - new_success - same} changed to a different error."
+    )
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n\nInterrupted by user. Exiting cleanly.")
